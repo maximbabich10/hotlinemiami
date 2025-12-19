@@ -24,12 +24,26 @@ class CianMailer {
         this.maxPerPage = config.maxPerPage || 10; // НЕ ИСПОЛЬЗУЕТСЯ - обрабатываются ВСЕ объявления на странице
         this.minPause = config.minPause || 4;
         this.maxPause = config.maxPause || 10;
+        const startPageNumber =
+            typeof config.startPage === 'number' && Number.isFinite(config.startPage) && config.startPage > 0
+                ? Math.floor(config.startPage)
+                : 1;
+        this.startPage = startPageNumber;
+        this.pageDirection = config.pageDirection === 'desc' ? 'desc' : 'asc';
         
         this.browser = null;
         this.page = null;
         this.processedFile = 'processed_ads.txt';
         this.processedIds = new Set();
         this.alwaysProcess = !!config.alwaysProcess;
+        // Режимы отладки (по умолчанию выключены, чтобы не трогать основную механику)
+        this.debugPagination = !!config.debugPagination;
+        // Если явно не задали keepBrowserOpenOnEnd, то в режиме debugPagination браузер оставляем открытым
+        if (typeof config.keepBrowserOpenOnEnd === 'boolean') {
+            this.keepBrowserOpenOnEnd = !!config.keepBrowserOpenOnEnd;
+        } else {
+            this.keepBrowserOpenOnEnd = this.debugPagination;
+        }
         this.notifier = typeof config.notifier === 'function' ? config.notifier : null;
         this.logFile = 'cian_mailer.log';
         this.errorLogFile = 'error_log.txt';
@@ -581,56 +595,58 @@ class CianMailer {
             // ШАГ 2: Ищем и заполняем поле телефона (по умолчанию показывается)
             this.log('🔍 Ищу поле ввода телефона в модальном окне...');
             try {
-                const phoneInput = await this.page.evaluateHandle(() => {
-                    const modal = document.querySelector('[role="dialog"]') || 
-                                 document.querySelector('.modal') || 
-                                 document.querySelector('[class*="Modal"]');
-                    
-                    if (!modal) return null;
-                    
-                    return modal.querySelector('input[type="tel"]') || 
-                           modal.querySelector('input[name="phone"]') ||
-                           modal.querySelector('input[autocomplete="tel"]') ||
-                           modal.querySelector('input[placeholder*="телефон"]') ||
-                           modal.querySelector('input[placeholder*="Телефон"]') ||
-                           modal.querySelector('input[type="text"]');
-                });
-    
-                const phoneElement = phoneInput.asElement();
-                if (!phoneElement) {
-                    throw new Error('Поле телефона не найдено в модальном окне');
+                const tryFindAndTypePhone = async () => {
+                    const handle = await this.page.evaluateHandle(() => {
+                        const modal = document.querySelector('[role="dialog"]') || 
+                                      document.querySelector('.modal') || 
+                                      document.querySelector('[class*="Modal"]');
+                        if (!modal) return null;
+                        return modal.querySelector('input[type="tel"]') || 
+                               modal.querySelector('input[name*="phone" i]') ||
+                               modal.querySelector('input[autocomplete="tel"]') ||
+                               modal.querySelector('input[placeholder*="тел" i]') ||
+                               modal.querySelector('input[type="text"]');
+                    });
+                    const el = handle.asElement();
+                    if (!el) return false;
+                    this.log('✅ Найдено поле телефона в модальном окне');
+                    const formattedPhone = `+7 (${this.phone.substring(0, 3)}) ${this.phone.substring(3, 6)}-${this.phone.substring(6, 8)}-${this.phone.substring(8, 10)}`;
+                    this.log(`📱 Ввожу номер: +7 (${this.phone.substring(0, 3)}) ***-**-${this.phone.substring(8, 10)}`);
+                    await el.evaluate(elm => elm.scrollIntoView({ block: 'center' }));
+                    await this.delay(0.5, 0.5);
+                    await el.focus();
+                    await this.delay(0.3, 0.3);
+                    await el.evaluate(elm => { elm.value = ''; });
+                    await this.delay(0.2, 0.2);
+                    for (const char of formattedPhone) {
+                        await el.type(char, { delay: Math.random() * 100 + 50 });
+                    }
+                    await this.delay(0.5, 1);
+                    this.log('✅ Номер телефона введён посимвольно');
+                    return true;
+                };
+
+                let typed = await tryFindAndTypePhone();
+                if (!typed) {
+                    this.log('⚠️ Поле телефона не найдено, пробую переоткрыть модалку', 'warning');
+                    // Если модалка закрылась — переоткрываем
+                    await this.page.evaluate(() => {
+                        const btn = document.querySelector('[data-name="LoginButton"], a[href*="auth"]');
+                        if (btn) (btn).click();
+                    }).catch(() => {});
+                    await this.page.waitForSelector('[role="dialog"], .modal, [class*="Modal"]', { timeout: 8000 }).catch(() => null);
+                    await this.delay(1, 2);
+                    typed = await tryFindAndTypePhone();
                 }
-    
-                this.log('✅ Найдено поле телефона в модальном окне');
-    
-                // Форматируем номер: добавляем +7
-                const formattedPhone = `+7 (${this.phone.substring(0, 3)}) ${this.phone.substring(3, 6)}-${this.phone.substring(6, 8)}-${this.phone.substring(8, 10)}`;
-                this.log(`📱 Ввожу номер: +7 (${this.phone.substring(0, 3)}) ***-**-${this.phone.substring(8, 10)}`);
-    
-                // Делаем поле видимым и активным
-                await phoneElement.evaluate(el => {
-                    el.scrollIntoView({ block: 'center' });
-                });
-                await this.delay(0.5, 0.5);
-    
-                // Фокусируемся и очищаем
-                await phoneElement.focus();
-                await this.delay(0.3, 0.3);
-    
-                await phoneElement.evaluate(el => el.value = '');
-                await this.delay(0.2, 0.2);
-    
-                // Вводим номер ПОСИМВОЛЬНО с задержками (как человек)
-                for (const char of formattedPhone) {
-                    await phoneElement.type(char, { delay: Math.random() * 100 + 50 });
+                if (!typed) {
+                    this.log('❌ Поле телефона не найдено после повторной попытки', 'error');
+                    await this.page.screenshot({ path: 'phone_input_error.png' }).catch(() => {});
+                    return false;
                 }
-    
-                await this.delay(0.5, 1);
-                this.log('✅ Номер телефона введён посимвольно');
             } catch (e) {
                 this.log(`❌ Ошибка ввода телефона: ${e.message}`, 'error');
-                await this.page.screenshot({ path: 'phone_input_error.png' });
-                throw e;
+                await this.page.screenshot({ path: 'phone_input_error.png' }).catch(() => {});
+                return false;
             }
     
             // ШАГ 3: Нажимаем "Получить код"
@@ -734,12 +750,35 @@ class CianMailer {
                 throw e;
             }
     
-            // ШАГ 6: Выбор аккаунта (второй вариант)
+            // БЫСТРАЯ ПРОВЕРКА: возможно, авторизация уже завершена без дополнительных шагов
+            this.log('🔎 Проверяю состояние авторизации по UI...');
+            const uiLoggedInEarly = await this.page.waitForFunction(() => {
+                const hasUserMenu = !!document.querySelector('[data-name="HeaderUserMenu"]');
+                const hasLogout = Array.from(document.querySelectorAll('a,button')).some(el => /выйти/i.test(el.textContent || ''));
+                return hasUserMenu || hasLogout;
+            }, { timeout: 15000 }).then(() => true).catch(() => false);
+            if (uiLoggedInEarly) {
+                this.log('✅ Авторизация успешна (обнаружены элементы авторизованного UI)');
+                return true;
+            }
+
+            // ШАГ 6: Выбор аккаунта (если появляется модалка)
             this.log('🔍 Ищу модальное окно выбора аккаунта...');
-            const accountChoiceModal = await this.page.waitForSelector('div[role="dialog"], .modal, [class*="Modal"]', { timeout: 10000 });
+            const accountChoiceModal = await this.page.waitForSelector('div[role="dialog"], .modal, [class*="Modal"]', { timeout: 10000 }).catch(() => null);
             if (!accountChoiceModal) {
-                this.log('❌ Модальное окно выбора аккаунта не найдено', 'error');
-                throw new Error('Модальное окно выбора аккаунта не найдено');
+                this.log('ℹ️ Модальное окно выбора аккаунта не появилось — пробую определить авторизацию по UI', 'warning');
+                const uiLoggedIn = await this.page.waitForFunction(() => {
+                    const hasUserMenu = !!document.querySelector('[data-name="HeaderUserMenu"]');
+                    const hasLogout = Array.from(document.querySelectorAll('a,button')).some(el => /выйти/i.test(el.textContent || ''));
+                    return hasUserMenu || hasLogout;
+                }, { timeout: 10000 }).then(() => true).catch(() => false);
+                if (uiLoggedIn) {
+                    this.log('✅ Авторизация успешна (обнаружены элементы авторизованного UI)');
+                    return true;
+                } else {
+                    this.log('❌ Не удалось подтвердить авторизацию: нет модалки выбора аккаунта и признаков авторизованного UI', 'error');
+                    return false;
+                }
             }
     
             // Ищем второй аккаунт
@@ -753,8 +792,19 @@ class CianMailer {
             });
     
             if (!secondAccountButton) {
-                this.log('❌ Второй аккаунт не найден', 'error');
-                throw new Error('Не найден второй аккаунт');
+                this.log('ℹ️ Второй аккаунт по ожидаемому email не найден. Пробую определить авторизацию по UI', 'warning');
+                const uiLoggedIn = await this.page.waitForFunction(() => {
+                    const hasUserMenu = !!document.querySelector('[data-name="HeaderUserMenu"]');
+                    const hasLogout = Array.from(document.querySelectorAll('a,button')).some(el => /выйти/i.test(el.textContent || ''));
+                    return hasUserMenu || hasLogout;
+                }, { timeout: 10000 }).then(() => true).catch(() => false);
+                if (uiLoggedIn) {
+                    this.log('✅ Авторизация успешна (обнаружены элементы авторизованного UI)');
+                    return true;
+                } else {
+                    this.log('❌ Не удалось подтвердить авторизацию без выбора аккаунта', 'error');
+                    return false;
+                }
             }
     
             await secondAccountButton.click();
@@ -765,7 +815,7 @@ class CianMailer {
             const passwordInput = await this.page.waitForSelector('input[name="password"]', { timeout: 10000 });
             if (!passwordInput) {
                 this.log('❌ Поле для ввода пароля не найдено', 'error');
-                throw new Error('Поле для ввода пароля не найдено');
+                return false;
             }
     
             await passwordInput.focus();
@@ -782,18 +832,27 @@ class CianMailer {
             const loginButton = await this.page.$('button[data-name="LoginBtn"]');
             if (!loginButton) {
                 this.log('❌ Кнопка "Войти" не найдена', 'error');
-                throw new Error('Кнопка "Войти" не найдена');
+                return false;
             }
     
             await loginButton.click();
             this.log('✅ Кнопка "Войти" нажата');
     
-            // ШАГ 8: Ждем завершения авторизации
-            this.log('⏳ Жду завершения авторизации...');
-            await this.page.waitForNavigation({ waitUntil: 'networkidle0' });
-    
-            this.log('✅ Авторизация успешна!');
-            return true;
+            // ШАГ 8: Ждем подтверждения авторизации по признакам UI
+            this.log('⏳ Жду подтверждения авторизации по UI...');
+            const uiLoggedInAfterPassword = await this.page.waitForFunction(() => {
+                const hasUserMenu = !!document.querySelector('[data-name="HeaderUserMenu"]');
+                const hasLogout = Array.from(document.querySelectorAll('a,button')).some(el => /выйти/i.test(el.textContent || ''));
+                return hasUserMenu || hasLogout;
+            }, { timeout: 20000 }).then(() => true).catch(() => false);
+            if (uiLoggedInAfterPassword) {
+                this.log('✅ Авторизация успешна!');
+                return true;
+            } else {
+                this.log('❌ Не удалось подтвердить авторизацию после ввода пароля', 'error');
+                await this.page.screenshot({ path: 'auth_not_logged_in.png' }).catch(() => {});
+                return false;
+            }
     
         } catch (error) {
             this.log(`Ошибка авторизации: ${error.message}`, 'error');
@@ -1980,11 +2039,31 @@ class CianMailer {
                 throw new Error('Не удалось запустить браузер');
             }
 
-            const loginSuccess = await this.loginToCian();
+            let loginSuccess = await this.loginToCian();
             if (!loginSuccess) {
-                this.log('❌ АВТОРИЗАЦИЯ НЕ УДАЛАСЬ!', 'error');
-                this.log('📸 Проверьте скриншоты: auth_failed.png или auth_not_logged_in.png');
-                throw new Error('Не удалось авторизоваться - проверьте номер телефона');
+                this.log('⚠️ Не удалось подтвердить авторизацию в шаге логина. Проверяю авторизацию по UI...', 'warning');
+                // Дополнительная мягкая проверка авторизации без падения
+                const uiOk = await this.isLoggedInUI(8000);
+                if (!uiOk) {
+                    // Пытаемся обновить/перезайти на главную и проверить ещё раз
+                    try {
+                        await this.safeGoto('https://www.cian.ru/', { attempts: 2 });
+                    } catch {}
+                    const uiOkAfterMain = await this.isLoggedInUI(8000);
+                    if (!uiOkAfterMain) {
+                        if (this.isRentMode()) {
+                            this.log('❌ АВТОРИЗАЦИЯ НЕ УДАЛАСЬ!', 'error');
+                            this.log('📸 Проверьте скриншоты: auth_failed.png или auth_not_logged_in.png');
+                            throw new Error('Не удалось авторизоваться - проверьте номер телефона');
+                        } else {
+                            this.log('⚠️ Авторизация по UI не подтверждена, продолжу попытку через переход на базовую категорию (покупка)', 'warning');
+                        }
+                    } else {
+                        loginSuccess = true;
+                    }
+                } else {
+                    loginSuccess = true;
+                }
             }
             
             this.log('✅ Авторизация подтверждена!');
@@ -2007,28 +2086,111 @@ class CianMailer {
             
 
             // Открываем страницу поиска
-            this.searchBaseUrl = this.normalizeSearchBaseUrl(this.searchUrl);
-            const firstPageUrl = this.composeSearchUrlForPage(1);
-            this.log(`🌐 Открываю страницу поиска...`);
-            await this.page.goto(firstPageUrl, { waitUntil: 'networkidle2' });
-            this.currentResultsUrl = this.page.url();
-            this.searchBaseUrl = this.normalizeSearchBaseUrl(this.currentResultsUrl || this.searchUrl);
-            await this.delay(3, 5);
+            const desiredStartPage = this.startPage && this.startPage > 0 ? this.startPage : 1;
+
+            if (this.isRentMode()) {
+                // АРЕНДА: прежний стабильный сценарий
+                this.searchBaseUrl = this.normalizeSearchBaseUrl(this.searchUrl);
+                const firstPageUrl = this.composeSearchUrlForPage(desiredStartPage);
+                this.log(`🌐 Открываю страницу поиска (аренда)...`);
+                await this.page.goto(firstPageUrl, { waitUntil: 'networkidle2' });
+                this.currentResultsUrl = this.page.url();
+                this.searchBaseUrl = this.normalizeSearchBaseUrl(this.currentResultsUrl || this.searchUrl);
+                await this.delay(3, 5);
+            } else {
+                // ПОКУПКА: новый устойчивый сценарий с базовой категорией
+                const baseCategoryUrl = 'https://www.cian.ru/kupit-kvartiru/';
+                this.log(`🌐 Открываю базовую категорию: ${baseCategoryUrl}`);
+                const openedBase = await this.safeGoto(baseCategoryUrl, { attempts: 3 });
+                if (!openedBase) {
+                    this.log('⚠️ Не удалось открыть базовую категорию (покупка), продолжаю попытку перехода на фильтры', 'warning');
+                } else {
+                    await this.dismissOverlays();
+                }
+
+                this.searchBaseUrl = this.normalizeSearchBaseUrl(this.searchUrl);
+                const firstPageUrl = this.composeSearchUrlForPage(desiredStartPage);
+                this.log(`🌐 Открываю страницу поиска с фильтрами (покупка)...`);
+                const openedFilters = await this.safeGoto(firstPageUrl, { attempts: 3 });
+                if (!openedFilters) {
+                    this.log('❌ Не удалось открыть страницу с фильтрами (покупка) после нескольких попыток', 'error');
+                }
+
+                let listingsReady = await this.waitForListings(20000);
+                if (!listingsReady) {
+                    this.log('⚠️ Выдача не появилась, выполняю перезагрузку страницы (покупка)', 'warning');
+                    try {
+                        await this.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+                    } catch {}
+                    listingsReady = await this.waitForListings(15000);
+                }
+                this.currentResultsUrl = this.page.url();
+                await this.delay(2, 3);
+
+                // Дополнительная проверка: если кнопка "Войти" всё ещё видна — авторизация не активна
+                const loginVisible = await this.isLoginPromptVisible(3000);
+                if (loginVisible) {
+                    this.log('❌ Обнаружена кнопка "Войти" после перехода на базовую/фильтры — авторизация не активна', 'error');
+                    try { await this.page.screenshot({ path: 'auth_not_logged_in.png' }); } catch {}
+                    return { success: false, error: 'Авторизация не активна после перехода на фильтры' };
+                }
+            }
 
             // Обрабатываем страницы
             let totalProcessed = 0;
             const maxPagesLimit = Number.isFinite(this.maxPages) ? this.maxPages : null;
-            let currentPage = 1;
+            const goingDesc = this.pageDirection === 'desc';
+            let currentPage = this.startPage && this.startPage > 0 ? this.startPage : 1;
+            let pagesVisited = 0;
+            let stopReason = null;
 
             while (true) {
-                if (maxPagesLimit && currentPage > maxPagesLimit) {
+                // В режиме по убыванию, как только номер страницы стал < 1 — дальше идти некуда
+                if (goingDesc && currentPage < 1) {
+                    if (!stopReason) {
+                        stopReason = {
+                            type: 'no-more-pages',
+                            page: currentPage,
+                            url: this.page ? this.page.url() : null
+                        };
+                    }
                     break;
                 }
 
-                if (currentPage > 1) {
+                // Лимит на количество страниц (MAX_PAGES) — считаем по количеству фактически обработанных страниц
+                if (maxPagesLimit && pagesVisited >= maxPagesLimit) {
+                    this.log(`⚠️ Достигнут предел maxPages (${maxPagesLimit}). Останавливаю переход по страницам.`, 'warning');
+                    stopReason = {
+                        type: 'max-pages-reached',
+                        page: currentPage,
+                        url: this.page ? this.page.url() : null
+                    };
+                    break;
+                }
+
+                // Для самой первой страницы мы уже на нужном URL, дальше ходим navigateToResultsPage
+                if (pagesVisited > 0) {
                     const navigated = await this.navigateToResultsPage(currentPage);
                     if (!navigated) {
                         this.log('⚠️ Не удалось перейти на следующую страницу, завершаю обход.', 'warning');
+                        // Фиксируем причину остановки и делаем скриншот, чтобы увидеть «проблемное место»
+                        stopReason = {
+                            type: 'navigation-failed',
+                            page: currentPage,
+                            url: this.page ? this.page.url() : null
+                        };
+                        try {
+                            const screenshotName = `pagination_stuck_page_${currentPage}_${Date.now()}.png`;
+                            if (this.page) {
+                                await this.page.screenshot({ path: screenshotName, fullPage: true });
+                                this.log(`📸 Скриншот состояния пагинации сохранён: ${screenshotName}`, 'warning');
+                            }
+                        } catch (screenshotError) {
+                            this.log(`⚠️ Не удалось сохранить скриншот при залипании пагинации: ${screenshotError.message}`, 'warning');
+                        }
+                        if (this.debugPagination) {
+                            this.log('🔎 Режим отладки пагинации включён — браузер останется открыт после завершения для анализа.', 'warning');
+                        }
                         break;
                     }
                 }
@@ -2043,16 +2205,19 @@ class CianMailer {
                     this.log('⚠️ На странице не найдено новых объявлений, перехожу к следующей.', 'warning');
                 }
 
-                if (maxPagesLimit && currentPage >= maxPagesLimit) {
-                    this.log(`⚠️ Достигнут предел maxPages (${maxPagesLimit}). Останавливаю переход по страницам.`, 'warning');
-                    break;
-                }
-
                 const pause = Math.random() * (10 - 5) + 5;
                 this.log(`⏸️ Пауза ${pause.toFixed(1)} сек перед следующей страницей...`);
                 await this.delay(pause, pause);
+                pagesVisited += 1;
+                currentPage = goingDesc ? currentPage - 1 : currentPage + 1;
+            }
 
-                currentPage += 1;
+            if (stopReason) {
+                this.log(
+                    `ℹ️ Цикл по страницам остановился по причине "${stopReason.type}" на странице ${stopReason.page}` +
+                    (stopReason.url ? ` (URL: ${stopReason.url})` : ''),
+                    'warning'
+                );
             }
 
             this.log(`\n${'='.repeat(60)}`);
@@ -2076,14 +2241,18 @@ class CianMailer {
             
             return { success: false, error: error.message };
         } finally {
-            if (this.browser) {
+            const shouldKeepBrowserOpen = !!(this.keepBrowserOpenOnEnd && this.browser);
+
+            if (this.browser && !shouldKeepBrowserOpen) {
                 this.log('Закрываю браузер через 5 секунд...');
                 await this.delay(5, 5);
                 await this.browser.close();
+            } else if (shouldKeepBrowserOpen) {
+                this.log('🧷 Режим отладки: браузер оставлен открытым, автоматическое закрытие отключено.', 'warning');
             }
             
             // Удаляем временный профиль Chrome для чистого следующего запуска
-            if (this.tempProfileDir && fsSync.existsSync(this.tempProfileDir)) {
+            if (this.tempProfileDir && fsSync.existsSync(this.tempProfileDir) && !shouldKeepBrowserOpen) {
                 try {
                     this.log('🧹 Очищаю временный профиль Chrome...');
                     // Используем рекурсивное удаление
@@ -2117,10 +2286,15 @@ class CianMailer {
 
         this.log(`🌐 Пытаюсь перейти на страницу ${pageNumber} по URL ${targetUrl}`);
 
+        const rentMode = this.isRentMode();
         let directNavigationSucceeded = false;
         try {
-            await this.page.goto(targetUrl, { waitUntil: 'networkidle2' });
-            directNavigationSucceeded = true;
+            if (rentMode) {
+                await this.page.goto(targetUrl, { waitUntil: 'networkidle2' });
+                directNavigationSucceeded = true;
+            } else {
+                directNavigationSucceeded = await this.safeGoto(targetUrl, { attempts: 3 });
+            }
         } catch (error) {
             this.log(`⚠️ Прямой переход на ${targetUrl} завершился ошибкой: ${error.message}`, 'warning');
         }
@@ -2145,10 +2319,17 @@ class CianMailer {
         }
 
         try {
-            await Promise.race([
-                this.page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null),
-                this.page.waitForFunction(prev => window.location.href !== prev, { timeout: 15000 }, previousUrl).catch(() => null)
-            ]);
+            if (rentMode) {
+                await Promise.race([
+                    this.page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null),
+                    this.page.waitForFunction(prev => window.location.href !== prev, { timeout: 15000 }, previousUrl).catch(() => null)
+                ]);
+            } else {
+                await Promise.race([
+                    this.page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => null),
+                    this.page.waitForFunction(prev => window.location.href !== prev, { timeout: 15000 }, previousUrl).catch(() => null)
+                ]);
+            }
         } catch {}
 
         await this.delay(2, 3);
@@ -2192,6 +2373,125 @@ class CianMailer {
             this.log(`Не удалось нормализовать URL поиска: ${error.message}`, 'warning');
             return url;
         }
+    }
+
+    isRentMode() {
+        try {
+            const base = (this.searchBaseUrl || this.searchUrl || '').toLowerCase();
+            if (!base) return false;
+            return base.includes('deal_type=rent') || base.includes('/snyat-kvartiru');
+        } catch {
+            return false;
+        }
+    }
+
+    async isLoggedInUI(timeoutMs = 0) {
+        try {
+            if (timeoutMs && timeoutMs > 0) {
+                const ok = await this.page.waitForFunction(() => {
+                    const hasUserMenu = !!document.querySelector('[data-name="HeaderUserMenu"]');
+                    const hasLogout = Array.from(document.querySelectorAll('a,button')).some(el => /выйти/i.test(el.textContent || ''));
+                    return hasUserMenu || hasLogout;
+                }, { timeout: timeoutMs }).then(() => true).catch(() => false);
+                return ok;
+            }
+            return await this.page.evaluate(() => {
+                const hasUserMenu = !!document.querySelector('[data-name="HeaderUserMenu"]');
+                const hasLogout = Array.from(document.querySelectorAll('a,button')).some(el => /выйти/i.test(el.textContent || ''));
+                return hasUserMenu || hasLogout;
+            });
+        } catch {
+            return false;
+        }
+    }
+
+    async isLoginPromptVisible(timeoutMs = 0) {
+        try {
+            if (timeoutMs && timeoutMs > 0) {
+                const ok = await this.page.waitForSelector('[data-name="LoginButton"], a[href*="auth"]', { timeout: timeoutMs, visible: true })
+                    .then(() => true)
+                    .catch(() => false);
+                return ok;
+            }
+            return await this.page.evaluate(() => {
+                const el = document.querySelector('[data-name="LoginButton"], a[href*="auth"]');
+                if (!el) return false;
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            });
+        } catch {
+            return false;
+        }
+    }
+    async safeGoto(url, options = {}) {
+        const attempts = typeof options.attempts === 'number' ? Math.max(1, options.attempts) : 3;
+        const waitStrategies = ['domcontentloaded', 'domcontentloaded', 'load'];
+        for (let i = 0; i < attempts && i < waitStrategies.length; i++) {
+            const waitUntil = waitStrategies[i];
+            try {
+                this.log(`🌐 Перехожу по URL (попытка ${i + 1}/${attempts}, waitUntil=${waitUntil}): ${url}`);
+                await this.page.goto(url, { waitUntil, timeout: 45000 });
+                return true;
+            } catch (error) {
+                this.log(`⚠️ Не удалось перейти по URL (попытка ${i + 1}): ${error.message}`, 'warning');
+            }
+        }
+        return false;
+    }
+
+    async waitForListings(timeoutMs = 20000) {
+        try {
+            const start = Date.now();
+            const ok = await this.page
+                .waitForFunction(() => {
+                    const has = (sel) => !!document.querySelector(sel);
+                    return (
+                        has('[data-name="CardComponent"]') ||
+                        has('a[href*="/sale/flat/"]') ||
+                        has('a[href*="/rent/flat/"]') ||
+                        has('[data-name="LinkArea"] a')
+                    );
+                }, { timeout: timeoutMs })
+                .then(() => true)
+                .catch(() => false);
+            this.log(ok ? `✅ Выдача обнаружена за ${(Date.now() - start)} мс` : '⚠️ Не дождался появления карточек', ok ? 'success' : 'warning');
+            return ok;
+        } catch {
+            return false;
+        }
+    }
+
+    async dismissOverlays() {
+        try {
+            await this.page.evaluate(() => {
+                const clickIfVisible = (el) => {
+                    if (!el) return false;
+                    const rect = el.getBoundingClientRect();
+                    const visible = rect.width > 0 && rect.height > 0;
+                    if (visible) {
+                        el.click();
+                        return true;
+                    }
+                    return false;
+                };
+                const candidates = Array.from(document.querySelectorAll('button, [role="button"], a'));
+                const texts = ['принять', 'понятно', 'да, верно', 'ок', 'хорошо', 'закрыть', 'хорошо', 'не сейчас'];
+                let clicked = 0;
+                for (const el of candidates) {
+                    const t = (el.textContent || '').toLowerCase().trim();
+                    if (t && texts.some(x => t.includes(x))) {
+                        if (clickIfVisible(el)) clicked++;
+                    }
+                }
+                // Пробуем закрыть крестики
+                const closeIcons = document.querySelectorAll('[aria-label*="закрыть" i], [class*="close"]');
+                closeIcons.forEach(el => clickIfVisible(el));
+                return clicked;
+            }).catch(() => 0);
+            // Дополнительно отправим Escape
+            try { await this.page.keyboard.press('Escape'); } catch {}
+            await this.delay(0.5, 1);
+        } catch {}
     }
 
     getPageNumberFromUrl(url) {
@@ -2269,5 +2569,6 @@ class CianMailer {
 }
 
 module.exports = CianMailer;
+
 
 

@@ -80,19 +80,26 @@ const cancelKeyboard = {
 };
 
 const DEFAULT_SALE_URL = 'https://www.cian.ru/cat.php?deal_type=sale&engine_version=2&flat_share=2&offer_seller_type%5B0%5D=2&offer_type=flat&region=1';
+// С сортировкой по НОВЫМ объявлениям (по убыванию даты создания)
+const DEFAULT_SALE_URL_SORTED = 'https://www.cian.ru/cat.php?deal_type=sale&engine_version=2&flat_share=2&offer_seller_type%5B0%5D=2&offer_type=flat&region=1&sort=creation_date_desc';
 
 const CATEGORY_OPTIONS = {
     sale: {
         key: 'sale',
         title: '🏠 Покупка квартир',
         description: 'Покупка квартир (настройка по умолчанию)',
-        searchUrl: DEFAULT_SALE_URL
+        searchUrl: DEFAULT_SALE_URL_SORTED,
+        // Стартуем с 54-й страницы и идём в сторону уменьшения номера страницы
+        startPage: 54,
+        pageDirection: 'desc'
     },
     rent: {
         key: 'rent',
         title: '🏢 Аренда квартир без посредников',
         description: 'Аренда квартир, фильтр "без посредников"',
-        searchUrl: 'https://www.cian.ru/cat.php?deal_type=rent&engine_version=2&is_by_homeowner=1&offer_type=flat&region=1&sort=creation_date_desc&type=4'
+        searchUrl: 'https://www.cian.ru/cat.php?deal_type=rent&engine_version=2&is_by_homeowner=1&offer_type=flat&region=1&sort=creation_date_desc&type=4',
+        startPage: 1,
+        pageDirection: 'asc'
     }
 };
 
@@ -526,6 +533,12 @@ bot.on('message', async (msg) => {
             const maxPagesValue = process.env.MAX_PAGES ? parseInt(process.env.MAX_PAGES, 10) : null;
             const normalizedMaxPages = Number.isInteger(maxPagesValue) && maxPagesValue > 0 ? maxPagesValue : null;
             const selectedCategory = state.selectedCategory || CATEGORY_OPTIONS.sale;
+            const debugPagination =
+                (process.env.DEBUG_PAGINATION || '').toLowerCase() === '1' ||
+                (process.env.DEBUG_PAGINATION || '').toLowerCase() === 'true';
+            const keepBrowserOpenOnEnd =
+                (process.env.KEEP_BROWSER_OPEN_ON_END || '').toLowerCase() === '1' ||
+                (process.env.KEEP_BROWSER_OPEN_ON_END || '').toLowerCase() === 'true';
             
             // Создаем экземпляр CianMailer с данными пользователя
             currentMailer = new CianMailer({
@@ -535,7 +548,12 @@ bot.on('message', async (msg) => {
                 minPause: parseInt(process.env.MIN_PAUSE || '3'),
                 maxPause: parseInt(process.env.MAX_PAUSE || '5'),
                 searchUrl: selectedCategory.searchUrl,
+                startPage: selectedCategory.startPage || 1,
+                pageDirection: selectedCategory.pageDirection || 'asc',
                 messageVariants: savedMessages, // Передаем сохраненные варианты напрямую
+                // Режимы отладки пагинации / завершения
+                debugPagination,
+                keepBrowserOpenOnEnd,
                 // Расширение rektCaptcha (если указано в .env)
                 rektCaptchaExtensionPath: process.env.REKT_CAPTCHA_EXTENSION_PATH || null,
                 rektCaptchaAutoOpen: true,
